@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.lang.ref.Reference;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
@@ -38,6 +40,7 @@ import javafx.scene.layout.HBox;
 import org.jabref.gui.clipboard.ClipBoardManager;
 import org.jabref.gui.desktop.os.NativeDesktop;
 import org.jabref.gui.dialogs.AutosaveUiManager;
+import org.jabref.gui.exporter.SaveDatabaseAction;
 import org.jabref.gui.externalfiletype.ExternalFileTypes;
 import org.jabref.gui.frame.ExternalApplicationsPreferences;
 import org.jabref.gui.groups.GroupsPreferences;
@@ -58,6 +61,11 @@ import org.jabref.logic.formatter.casechanger.LowerCaseFormatter;
 import org.jabref.logic.git.util.GitHandlerRegistry;
 import org.jabref.logic.importer.ParserResult;
 import org.jabref.logic.journals.JournalAbbreviationRepository;
+import org.jabref.logic.l10n.Localization;
+import org.jabref.logic.search.sqlbased.PostgresServer;
+import org.jabref.logic.shared.DBMSConnectionPropertiesBuilder;
+import org.jabref.logic.shared.DatabaseLocation;
+import org.jabref.logic.shared.DatabaseSynchronizer;
 import org.jabref.logic.undo.JabRefUndoManager;
 import org.jabref.logic.undo.UndoManager;
 import org.jabref.logic.util.BackgroundTask;
@@ -71,6 +79,8 @@ import org.jabref.model.entry.BibEntryTypesManager;
 import org.jabref.model.entry.field.StandardField;
 import org.jabref.model.entry.types.StandardEntryType;
 import org.jabref.model.search.SearchDisplayMode;
+import org.jabref.model.search.query.SearchQuery;
+import org.jabref.model.undo.UndoableFieldChange;
 import org.jabref.model.util.DummyFileUpdateMonitor;
 import org.jabref.model.util.FileUpdateMonitor;
 
@@ -92,10 +102,12 @@ import org.mockito.Mockito;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /// Closing a library has to release the tab that showed it.
@@ -199,6 +211,21 @@ class LibraryTabRetentionTest {
                 }
             });
         });
+    }
+
+    @Test
+    void searchRunsInMemoryIfPostgresIsEnabledButNotRunning() throws SQLException {
+        PostgresServer postgresServer = mock(PostgresServer.class);
+        when(postgresServer.getConnection()).thenThrow(new SQLException("Postgres server is not running"));
+        Injector.setModelOrService(PostgresServer.class, postgresServer);
+        when(preferences.getSearchPreferences().usePostgresSearchProperty()).thenReturn(new SimpleBooleanProperty(true));
+        setUpTabPane();
+
+        LibraryTab tab = openTab();
+
+        BibEntry entry = tab.getBibDatabaseContext().getEntries().getFirst();
+        assertTrue(tab.getSearchContext().isEntryMatched(entry, new SearchQuery("title = Title")));
+        closeTab(tab);
     }
 
     private LibraryTab openTab() {
@@ -415,6 +442,8 @@ class LibraryTabRetentionTest {
         Path file = tempDir.resolve("library.bib");
         LibraryTab tab = openTabWithSaveAction(file);
         AutosaveUiManager autosave = createAutosave(tab);
+        stateManager.getUndoManager(tab.getBibDatabaseContext()).markChanged();
+        JavaFxExtension.awaitEvents();
         List<CompletableFuture<Boolean>> runningAutosave = new ArrayList<>();
 
         JavaFxExtension.invokeAndWait(() -> {
@@ -432,6 +461,65 @@ class LibraryTabRetentionTest {
         assertTrue(Files.readString(file).contains("{uppercase title}"));
         assertFalse(tab.isSaving());
         assertFalse(hasUndoManager);
+    }
+
+    // [utest->req~jabgui.save.skip-unchanged-library~1]
+    @Test
+    void savingAnEditedLibraryClearsTheModifiedMarkerAndLetsItClose(@TempDir Path tempDir) throws IOException {
+        setUpTabPane();
+        Path file = tempDir.resolve("library.bib");
+        LibraryTab tab = openTabWithSaveAction(file);
+        BibDatabaseContext context = tab.getBibDatabaseContext();
+        GuiUndoManager journal = stateManager.getUndoManager(context);
+        BibEntry entry = context.getEntries().getFirst();
+        SaveDatabaseAction save = new SaveDatabaseAction(tab, dialogService, preferences, new BibEntryTypesManager(), stateManager, mock(JournalAbbreviationRepository.class));
+
+        JavaFxExtension.invokeAndWait(() -> {
+            journal.applyEdit(new UndoableFieldChange(entry, StandardField.TITLE, "UPPERCASE TITLE", "Edited Title"));
+            assertTrue(tab.isModified());
+            assertEquals(SaveDatabaseAction.SaveResult.SUCCESS, save.save());
+        });
+        assertTrue(Files.readString(file).contains("{edited title}"));
+
+        JavaFxExtension.invokeAndWait(() -> {
+            assertFalse(tab.isModified());
+            assertTrue(tab.requestClose());
+            assertEquals(SaveDatabaseAction.SaveResult.SUCCESS, save.save());
+        });
+        verify(dialogService).notify(Localization.lang("Library saved"));
+        verify(dialogService).notify(Localization.lang("No changes to save"));
+        closeTab(tab);
+    }
+
+    // [utest->req~jabgui.save.skip-unchanged-library~1]
+    @Test
+    void autosaveWritesAnEditBeforeTheFxDirtyFlagUpdates(@TempDir Path tempDir) throws Exception {
+        setUpTabPane();
+        Path file = tempDir.resolve("library.bib");
+        LibraryTab tab = openTabWithSaveAction(file);
+        AutosaveUiManager autosave = createAutosave(tab);
+        GuiUndoManager journal = stateManager.getUndoManager(tab.getBibDatabaseContext());
+        JavaFxExtension.awaitEvents();
+        AtomicReference<CompletableFuture<Boolean>> runningAutosave = new AtomicReference<>();
+
+        JavaFxExtension.invokeAndWait(() -> {
+            CompletableFuture.runAsync(journal::markChanged).orTimeout(10, TimeUnit.SECONDS).join();
+            assertTrue(journal.hasChanged());
+            assertFalse(tab.isModified());
+
+            CompletableFuture<Boolean> save = CompletableFuture.supplyAsync(autosave::save);
+            runningAutosave.set(save);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            // The save action must enter the write path while the FX refresh is still queued.
+            while (!tab.isSaving() && !save.isDone() && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertTrue(tab.isSaving());
+            assertFalse(tab.isModified());
+        });
+
+        assertFalse(runningAutosave.get().get(10, TimeUnit.SECONDS));
+        assertTrue(Files.readString(file).contains("{uppercase title}"));
     }
 
     /// The autosave was due, but had not started yet when the tab was closed.
@@ -563,6 +651,95 @@ class LibraryTabRetentionTest {
         LibraryTab tab = openedTab.get(10, TimeUnit.SECONDS);
         assertSame(context, tab.getBibDatabaseContext());
         assertEquals(parsedState, tab.getAutosaveFileState());
+    }
+
+    @Test
+    void connectingTabIsNamedAfterItsDatabaseWithoutBeingASharedLibrary() {
+        setUpTabPane();
+
+        LibraryTab tab = openConnectingTab(BibDatabaseContext::new);
+
+        assertEquals("literature [" + Localization.lang("shared") + "]", tab.getText());
+        assertEquals(DatabaseLocation.LOCAL, tab.getBibDatabaseContext().getLocation());
+        closeTab(tab);
+    }
+
+    @Test
+    void closingAConnectingTabClosesTheConnectionWithoutAsking() {
+        DatabaseSynchronizer synchronizer = mock(DatabaseSynchronizer.class);
+        BibDatabaseContext connectedContext = new BibDatabaseContext();
+        connectedContext.convertToSharedDatabase(synchronizer);
+        setUpTabPane();
+        AtomicReference<LibraryTab> connectingTab = new AtomicReference<>();
+        LibraryTab tab = openConnectingTab(() -> {
+            // The user closes the tab while the connection attempt is still running
+            LibraryTab closingTab = connectingTab.get();
+            assertTrue(closingTab.requestClose());
+            tabPane.getTabs().remove(closingTab);
+            Event.fireEvent(closingTab, new Event(tabPane, closingTab, Tab.CLOSED_EVENT));
+            return connectedContext;
+        });
+        connectingTab.set(tab);
+
+        JavaFxExtension.invokeAndWait(tab::startDataLoadingTask);
+        JavaFxExtension.awaitEvents();
+
+        assertNotSame(connectedContext, tab.getBibDatabaseContext());
+        Mockito.verify(synchronizer).closeSharedDatabase();
+        Mockito.verifyNoInteractions(dialogService);
+    }
+
+    @Test
+    void establishedConnectionReplacesThePlaceholder() {
+        DatabaseSynchronizer synchronizer = mock(DatabaseSynchronizer.class);
+        when(synchronizer.getDBName()).thenReturn("literature");
+        when(synchronizer.getConnectionProperties()).thenReturn(new DBMSConnectionPropertiesBuilder().setHost("placeholder-test").setDatabase("literature").createDBMSConnectionProperties());
+        BibDatabaseContext connectedContext = new BibDatabaseContext();
+        connectedContext.convertToSharedDatabase(synchronizer);
+        setUpTabPane();
+        LibraryTab tab = openConnectingTab(() -> connectedContext);
+
+        JavaFxExtension.invokeAndWait(tab::startDataLoadingTask);
+        JavaFxExtension.awaitEvents();
+
+        assertSame(connectedContext, tab.getBibDatabaseContext());
+        assertFalse(tab.isLoading());
+        assertEquals("literature [" + Localization.lang("shared") + "]", tab.getText());
+
+        closeTab(tab);
+        Mockito.verify(synchronizer).finishClose();
+    }
+
+    /// A tab for a shared database whose connection attempt has not been started yet
+    private LibraryTab openConnectingTab(Callable<BibDatabaseContext> connectionTask) {
+        LibraryTabContainer tabContainer = mock(LibraryTabContainer.class);
+        when(tabContainer.getLibraryTabs()).thenReturn(FXCollections.observableArrayList());
+        @Nullable LibraryTab[] created = new LibraryTab[1];
+        JavaFxExtension.invokeAndWait(() -> {
+            LibraryTab tab = LibraryTab.createLibraryTab(
+                    connectionTask,
+                    new BibDatabaseContext(),
+                    "literature",
+                    dialogService,
+                    mock(AiService.class, Answers.RETURNS_DEEP_STUBS),
+                    preferences,
+                    stateManager,
+                    tabContainer,
+                    new DummyFileUpdateMonitor(),
+                    new BibEntryTypesManager(),
+                    mock(ClipBoardManager.class),
+                    taskExecutor,
+                    mock(GitHandlerRegistry.class),
+                    (_, _) -> {
+                    },
+                    _ -> {
+                    });
+            tabPane.getTabs().add(tab);
+            created[0] = tab;
+        });
+        // The title is set from a Platform.runLater
+        JavaFxExtension.awaitEvents();
+        return created[0];
     }
 
     private LibraryTab openTabWithSaveAction(Path file) throws IOException {

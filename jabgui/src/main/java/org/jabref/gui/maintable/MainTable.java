@@ -83,6 +83,7 @@ import org.jabref.model.entry.event.FieldChangedEvent;
 import org.jabref.model.entry.field.StandardField;
 import org.jabref.model.entry.identifier.DOI;
 import org.jabref.model.entry.types.StandardEntryType;
+import org.jabref.model.undo.UndoableInsertEntries;
 
 import com.google.common.eventbus.Subscribe;
 import com.tobiasdiez.easybind.Subscription;
@@ -683,10 +684,10 @@ public class MainTable extends TableView<BibEntryTableViewModel> {
                 .withField(StandardField.DOI, "10.47397/tb/44-3/tb138kopp-jabref")
                 .withField(StandardField.ISSN, "0896-3207")
                 .withField(StandardField.ISSUE, "138")
-                .withField(StandardField.YEAR, "2023")
-                .withChanged(true);
+                .withField(StandardField.YEAR, "2023");
 
         database.getDatabase().insertEntry(exampleEntry);
+        libraryTab.getUndoManager().addEdit(new UndoableInsertEntries(database.getDatabase(), exampleEntry));
         return exampleEntry;
     }
 
